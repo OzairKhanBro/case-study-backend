@@ -1,29 +1,38 @@
 """Plan queries behind the Run comparison page and the assistant's tools."""
 
-# TASK 2.1: Make the numbers correct on the large group.
-#
-# data/control_totals_<group>.csv is the pricing model's own allowed PMPM for every run, plan, and step.
-# Goal: for both groups, compare_runs returns one row per plan and step, and current_pmpm and
-# prior_pmpm match the control totals to the cent. No query should silently drop rows.
-#
-# TASK 2.2: Make the large group fast.
-#
-# Goal: compare_runs on the large group runs in under a second on your laptop, with 2.1 still holding.
-# Time it before and after each change.
-#
-# Keep the signatures of connect and compare_runs and the keys of each row; we run compare_runs
-# when we review your work. Everything else in this file is fair game.
-
 import duckdb
 
-DEFAULT_LIMIT = 10_000
+# The ALL channel is the plan total; RETAIL and MAIL are details of it, so summing every channel would
+# double count. A plan can have several membership segments, so member months are summed per plan
+# first; joining factors to membership row by row would repeat each factor once per segment.
+COMPARE_SQL = """
+WITH members AS (
+    SELECT plan_id, SUM(member_months) AS member_months
+    FROM membership
+    GROUP BY plan_id
+),
+pmpm AS (
+    SELECT f.run_id, f.plan_id, f.step, SUM(f.allowed) / m.member_months AS allowed_pmpm
+    FROM factors f
+    JOIN members m ON m.plan_id = f.plan_id
+    WHERE f.channel = 'ALL' AND f.run_id IN (?, ?)
+    GROUP BY f.run_id, f.plan_id, f.step, m.member_months
+)
+SELECT c.plan_id, c.step, c.allowed_pmpm AS current_pmpm, p.allowed_pmpm AS prior_pmpm,
+       c.allowed_pmpm - p.allowed_pmpm AS change
+FROM pmpm c
+JOIN pmpm p ON p.plan_id = c.plan_id AND p.step = c.step AND p.run_id = ?
+WHERE c.run_id = ?
+ORDER BY c.plan_id, c.step
+"""
 
 PMPM_SQL = """
-SELECT f.plan_id, f.step, SUM(f.allowed) / MAX(m.member_months) AS allowed_pmpm
+SELECT f.plan_id, f.step, SUM(f.allowed) / m.member_months AS allowed_pmpm
 FROM factors f
-JOIN membership m ON m.plan_id = f.plan_id
-WHERE f.run_id = ?
-GROUP BY f.plan_id, f.step
+JOIN (SELECT plan_id, SUM(member_months) AS member_months FROM membership GROUP BY plan_id) m
+  ON m.plan_id = f.plan_id
+WHERE f.run_id = ? AND f.channel = 'ALL'
+GROUP BY f.plan_id, f.step, m.member_months
 ORDER BY f.plan_id, f.step
 """
 
@@ -36,8 +45,9 @@ def connect(db_path: str) -> duckdb.DuckDBPyConnection:
     return con
 
 
-def run_query(con: duckdb.DuckDBPyConnection, sql: str, params: list, limit: int = DEFAULT_LIMIT) -> list[dict]:
-    cursor = con.execute(f"{sql} LIMIT {limit}", params)
+def run_query(con: duckdb.DuckDBPyConnection, sql: str, params: list) -> list[dict]:
+    # No LIMIT: a cap here silently dropped rows once a group had more than 10,000 plan-steps.
+    cursor = con.execute(sql, params)
     columns = [column[0] for column in cursor.description]
     return [dict(zip(columns, row)) for row in cursor.fetchall()]
 
@@ -49,18 +59,4 @@ def plan_step_pmpm(con: duckdb.DuckDBPyConnection, run_id: str) -> list[dict]:
 
 def compare_runs(con: duckdb.DuckDBPyConnection, current_run: str, prior_run: str) -> list[dict]:
     """Allowed PMPM for each plan and step in two runs, and the change between them."""
-    current = plan_step_pmpm(con, current_run)
-    prior = plan_step_pmpm(con, prior_run)
-    rows = []
-    for row in current:
-        match = next(r for r in prior if r["plan_id"] == row["plan_id"] and r["step"] == row["step"])
-        rows.append(
-            {
-                "plan_id": row["plan_id"],
-                "step": row["step"],
-                "current_pmpm": row["allowed_pmpm"],
-                "prior_pmpm": match["allowed_pmpm"],
-                "change": row["allowed_pmpm"] - match["allowed_pmpm"],
-            }
-        )
-    return rows
+    return run_query(con, COMPARE_SQL, [current_run, prior_run, prior_run, current_run])
